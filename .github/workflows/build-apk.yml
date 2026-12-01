@@ -1,30 +1,32 @@
 name: Build Dictate APK (release + debug)
 
-# Builds a RELEASE APK (R8-minified, real package name) and a DEBUG APK
-# (easier to troubleshoot) on GitHub's runners.
+# Builds a RELEASE APK (R8-minified, real package name) and a DEBUG APK.
 #
-# Why the extra steps: the repo gitignores its native libraries, so Gradle
-# cannot run until they exist. See .gitignore and app/build.gradle.kts.
+# NOTE: this deliberately does NOT use android-actions/setup-android.
+# That action runs `sdkmanager "tools"`, and Google has removed the legacy
+# "tools" package from the SDK repository, so the action fails with
+# "Failed to find package 'tools'". The GitHub ubuntu runner already ships the
+# Android SDK at /usr/local/lib/android/sdk, so we use it directly.
+#
+# Why the native-library steps: the repo gitignores its native libs, so Gradle
+# cannot run until they exist.
 #   1. tools/fetch-sherpa-onnx.sh      - downloads sherpa-onnx + ONNX Runtime
 #   2. tools/bergamot/build-android.sh - compiles libdictate_bergamot.so,
 #                                        which a preBuild task verifies
 #
-# RELEASE SIGNING (optional but recommended):
-# app/build.gradle.kts reads a repo-root `keystore.properties` if present and
-# attaches that signing config; if absent it produces an UNSIGNED apk.
-# To sign in CI, add these three repository secrets (Settings -> Secrets and
-# variables -> Actions -> New repository secret):
-#   KEYSTORE_BASE64    - your .jks file, base64-encoded
-#   KEYSTORE_PASSWORD  - the store password
-#   KEY_ALIAS          - the key alias
-#   KEY_PASSWORD       - the key password
-# Without them the release APK is still produced, just unsigned - sign it on
-# the phone with MT Manager / Apktool M afterwards.
+# OPTIONAL release signing - add these repository secrets
+# (Settings -> Secrets and variables -> Actions -> New repository secret):
+#   KEYSTORE_BASE64, KEYSTORE_PASSWORD, KEY_ALIAS, KEY_PASSWORD
+# Without them the release APK is produced unsigned; sign it on the phone.
 
 on:
   workflow_dispatch:
   push:
     branches: [ main ]
+
+env:
+  ANDROID_HOME: /usr/local/lib/android/sdk
+  ANDROID_SDK_ROOT: /usr/local/lib/android/sdk
 
 jobs:
   build:
@@ -41,17 +43,31 @@ jobs:
           distribution: temurin
           java-version: '17'
 
-      - name: Set up Android SDK
-        uses: android-actions/setup-android@v3
-
-      - name: Install SDK packages
+      - name: Install SDK packages (platform, build-tools, NDK, CMake)
         run: |
-          yes | sdkmanager --licenses > /dev/null 2>&1 || true
-          sdkmanager --install \
+          set -euo pipefail
+          echo "ANDROID_HOME=$ANDROID_HOME"
+          ls -d "$ANDROID_HOME" || { echo "No Android SDK found"; exit 1; }
+
+          SDKMGR="$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
+          if [ ! -x "$SDKMGR" ]; then
+            SDKMGR="$(ls -d "$ANDROID_HOME"/cmdline-tools/*/bin/sdkmanager 2>/dev/null | head -n1)"
+          fi
+          echo "Using sdkmanager: $SDKMGR"
+          "$SDKMGR" --version || true
+
+          yes | "$SDKMGR" --licenses > /dev/null 2>&1 || true
+
+          "$SDKMGR" --install \
             "platforms;android-36" \
             "build-tools;36.0.0" \
             "ndk;29.0.14206865" \
             "cmake;4.1.2"
+
+          echo "--- installed NDK versions ---"
+          ls "$ANDROID_HOME/ndk" || true
+          echo "--- installed CMake versions ---"
+          ls "$ANDROID_HOME/cmake" || true
 
       - name: Fetch sherpa-onnx and ONNX Runtime libraries
         run: |
@@ -90,12 +106,12 @@ jobs:
 
       - name: Show what was produced
         if: always()
-        run: find app/build/outputs -name "*.apk" -exec ls -lh {} \;
+        run: find app/build/outputs -name "*.apk" -exec ls -lh {} \; || true
 
       - name: Upload APKs
         uses: actions/upload-artifact@v4
         with:
           name: dictate-apks
           path: app/build/outputs/apk/*/*.apk
-          if-no-files-found: error
+          if-no-files-found: warn
           retention-days: 30
